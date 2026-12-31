@@ -1,0 +1,33 @@
+Harmonizer -- Japanese school-choir fork
+========================================
+
+This project is a fork of Harmonizer by dffmonolith:
+  https://github.com/dffmonolith/harmonizer
+Licensed under the MIT License (see LICENSE).
+Copyright (c) 2026 dffmonolith
+
+Modifications in this fork (choral formation presets SAB/SATB/TTBB/SSA,
+school-choir range preset, TTBB/SSA voicing fixes, key estimation from
+the melody, Japanese UI labels) are also distributed under the MIT License.
+
+Third-party material bundled with this software
+-----------------------------------------------
+
+Piano samples (app/harmonizer-piano-samples.json):
+  Salamander Grand Piano V3 by Alexander Holm
+  https://archive.org/details/SalamanderGrandPianoV3
+  Licensed under Creative Commons Attribution 3.0 Unported (CC BY 3.0).
+
+Choir, organ, strings and flute sound banks
+(app/harmonizer-bank-*.json), built from:
+  GeneralUser GS v2.0.3 by S. Christian Collins
+  https://www.schristiancollins.com
+  License text: app/tools/GeneralUser-GS-LICENSE.txt
+  (free for use in software projects and music creation, per that license)
+
+Clef and accidental glyph outlines:
+  Bravura font (SMuFL), (c) Steinberg Media Technologies
+  Licensed under the SIL Open Font License 1.1.
+
+Example arrangements in data/ are MIDI renderings of choral works by
+Barber, Bruckner, Byrd and Morley, as shipped by the upstream project.

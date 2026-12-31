@@ -473,7 +473,7 @@ function serveDir(dir){
   await page.waitForTimeout(300);
   await page.waitForTimeout(200);
   const grps = await page.$$('#partsBar .part-grp');
-  const ownBox = await grps[1].$('label:has-text("Own rhythm") input');
+  const ownBox = await grps[1].$('label:has-text("独立リズム") input');
   await ownBox.click();
   await page.waitForTimeout(300);
   // click C3, D3, E3 onto the (empty, own-rhythm) bass stave: octaves under the melody's C5 D5 E5

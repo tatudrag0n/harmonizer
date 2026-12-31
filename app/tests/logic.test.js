@@ -1855,5 +1855,117 @@ section('Instruments and the Sound setting (v3.0)');
   check('MusicXML/MIDI program falls back to the sound\'s program (Viola -> 49)', H.gmProgramFor('Viola') === 49 && H.gmProgramFor('Trumpet') === 57);
 })();
 
+
+// -------------------------------------------------------------------------
+// fork: Japanese school-choir formations, range presets, key estimation
+// -------------------------------------------------------------------------
+section('Choral formations / range presets / key estimation (fork)');
+(function(){
+  check('formation presets are SAB / SATB / TTBB / SSA',
+    H.CHORAL_FORMATION_ORDER.join(',') === 'sab,satb,ttbb,ssa' &&
+    H.CHORAL_FORMATIONS.ttbb.roles.join(',') === 'T,T2,Bar,B' &&
+    H.CHORAL_FORMATIONS.ssa.roles.join(',') === 'S,S2,A');
+  const ode = () => [note('E',0,4),note('E',0,4),note('F',0,4),note('G',0,4),note('G',0,4),note('F',0,4),note('E',0,4),note('D',0,4),
+    note('C',0,4),note('C',0,4),note('D',0,4),note('E',0,4),note('E',0,4),note('D',0,4),note('D',0,4,'h')];
+  const odeChords = () => [chord('C','maj',0),chord('C','maj',4),chord('G','maj',6),chord('C','maj',8),chord('G','maj',12),chord('C','maj',14)];
+  function sounding(part){
+    return (part.notes || []).filter(n => n.type === 'note').map(n => H.soundingSemitoneOfNote(n, part.clef));
+  }
+  // applyFormation sets roles/clefs in one action and keeps the tune on top
+  H.setSong(fourPartSong({ notes: ode(), chords: odeChords(), harmonyStyle: 'hymn' }));
+  check('applyFormation(ttbb) sets T/T2/Bar/B with tenor8va+bass clefs',
+    H.applyFormation('ttbb') === true &&
+    H.getSong().parts.map(p => p.role).join(',') === 'T,T2,Bar,B' &&
+    H.getSong().parts.map(p => p.clef).join(',') === 'tenor8va,tenor8va,bass,bass' &&
+    H.getSong().melodyPartId === H.getSong().parts[0].id &&
+    H.currentFormationId() === 'ttbb');
+  H.generatePartsFromMelodyAndChords();
+  let g = H.getSong();
+  const bassNotes = sounding(g.parts[3]);
+  check('TTBB Ode to Joy: no voice leaves its range',
+    g.parts.slice(1).every(p => sounding(p).every(x => x >= H.voiceRange(p.role)[0] && x <= H.voiceRange(p.role)[1])));
+  check('TTBB Ode to Joy: final bass note is the tonic (C), not the third',
+    bassNotes.length > 0 && bassNotes[bassNotes.length - 1] % 12 === 0);
+  check('applyFormation(ssa) sets S/S2/A on treble clefs',
+    H.applyFormation('ssa') === true &&
+    H.getSong().parts.map(p => p.role).join(',') === 'S,S2,A' &&
+    H.getSong().parts.every(p => p.clef === 'treble'));
+  H.generatePartsFromMelodyAndChords();
+  g = H.getSong();
+  const altoPitches = [...new Set(sounding(g.parts[2]))];
+  check('SSA Ode to Joy: alto moves instead of pedalling one pitch all song (' + altoPitches.join(',') + ')',
+    altoPitches.length >= 2);
+  check('SSA Ode to Joy: no parallels in Traditional style', H.findParallels().length === 0);
+  check('applyFormation rejects an unknown formation', H.applyFormation('nope') === false);
+  // range presets
+  H.setSong(fourPartSong({ notes: ode(), chords: odeChords(), harmonyStyle: 'hymn', rangePreset: 'school' }));
+  check('school range preset narrows S/B as specified',
+    H.voiceRange('S').join(',') === '60,81' && H.voiceRange('T').join(',') === '48,67' && H.voiceRange('B').join(',') === '41,58' &&
+    H.currentRangePresetId() === 'school');
+  H.generatePartsFromMelodyAndChords();
+  g = H.getSong();
+  check('school preset: generated voices stay inside school ranges',
+    g.parts.slice(1).every(p => sounding(p).every(x => x >= H.voiceRange(p.role)[0] && x <= H.voiceRange(p.role)[1])));
+  const norm = H.normalizeSong({ notes: [], parts: [], formation: 'ttbb', rangePreset: 'school' });
+  check('formation and range preset survive save/reload normalization',
+    norm.formation === 'ttbb' && norm.rangePreset === 'school' &&
+    H.normalizeSong({ notes: [], parts: [], formation: 'x', rangePreset: 'y' }).rangePreset === 'adult');
+  // key estimation
+  const odeFull = ode().concat([note('E',0,4),note('E',0,4),note('F',0,4),note('G',0,4),note('G',0,4),note('F',0,4),note('E',0,4),note('D',0,4),
+    note('C',0,4),note('C',0,4),note('D',0,4),note('E',0,4),note('D',0,4),note('C',0,4),note('C',0,4,'h')]);
+  const cEst = H.estimateKeyFromMelody(odeFull);
+  check('key estimation: Ode to Joy melody reads as C major first',
+    cEst.length >= 2 && cEst[0].key === 'C' && cEst[0].mode === 'major');
+  const aMinorMel = [note('A',0,4),note('B',0,4),note('C',0,5),note('B',0,4),note('A',0,4),note('G',1,4),note('A',0,4,'h')];
+  const aEst = H.estimateKeyFromMelody(aMinorMel);
+  check('key estimation: A harmonic-minor melody reads as A minor first',
+    aEst.length >= 1 && aEst[0].key === 'Am' && aEst[0].mode === 'minor');
+  check('key estimation: empty melody gives no candidates', H.estimateKeyFromMelody([]).length === 0);
+  H.setSong(fourPartSong({ notes: ode(), chords: [], key: 'G' }));
+  check('applyEstimatedKey sets the key and fills chord suggestions',
+    H.applyEstimatedKey('C') === true && H.getSong().key === 'C' && H.getSong().chords.length > 0);
+  check('applyEstimatedKey rejects an unknown key', H.applyEstimatedKey('H') === false);
+  // key estimation: the first-half excerpt alone (ends on D, never touches C)
+  const odeHalf = ode().slice(0, 8);
+  const halfEst = H.estimateKeyFromMelody(odeHalf);
+  check('key estimation: Ode to Joy first half alone reads as C major first (' +
+    halfEst.map(c => c.key).join(',') + ')',
+    halfEst.length >= 1 && halfEst[0].key === 'C' && halfEst[0].mode === 'major');
+  // chord suggestion: functional progression, secondary dominants, borrowed chords
+  const N = str => str.split(' ').map(t => {
+    const m = /^([A-G])(#|b)?(\d)(h)?$/.exec(t);
+    return note(m[1], m[2] === '#' ? 1 : (m[2] === 'b' ? -1 : 0), +m[3], m[4] ? 'h' : 'q');
+  });
+  const label = c => c.root.letter + (c.root.accidental === 1 ? '#' : (c.root.accidental === -1 ? 'b' : '')) + c.quality;
+  function suggest(notes, style, key){
+    H.setSong(fourPartSong({ notes, chords: [], harmonyStyle: style, key: key || 'C' }));
+    return H.suggestChords().map(label);
+  }
+  const odeSug = suggest(ode(), 'hymn');
+  check('suggest chords: Ode to Joy opens on the tonic, not iii (' + odeSug.join(' ') + ')',
+    odeSug[0] === 'Cmaj');
+  const secSug = suggest(N('C4 E4 G4 E4 F#4 A4 D5 C5 B4 D5 G4 B4 C5 E5 C5h'), 'hymn');
+  check('suggest chords: an F# melody tonicises V with a secondary dominant (' + secSug.join(' ') + ')',
+    secSug.includes('Ddom7') && secSug[secSug.indexOf('Ddom7') + 1] === 'Gmaj');
+  const borSug = suggest(N('C4 E4 G4 E4 F4 Ab4 C5 Ab4 G4 B4 D5 B4 C5 E5 C5h'), 'close');
+  check('suggest chords: an Ab melody borrows iv in close style (' + borSug.join(' ') + ')',
+    borSug.includes('Fmin'));
+  const folkSug = suggest(N('C4 D4 E4 G4 A4 G4 E4 D4 C4 D4 E4 D4 C4h C4h'), 'close');
+  check('suggest chords: no chord repeats measure after measure (' + folkSug.join(' ') + ')',
+    folkSug.every((c, i) => i === 0 || c !== folkSug[i - 1]) && folkSug[folkSug.length - 1] === 'Cmaj');
+  const minSug = suggest(N('A4 B4 C5 B4 A4 G#4 A4 B4 C5 D5 E5 D5 C5 B4 A4h'), 'hymn', 'Am');
+  check('suggest chords: minor key cadences through its dominant (' + minSug.join(' ') + ')',
+    minSug[0] === 'Amin' && minSug[minSug.length - 1] === 'Amin' && minSug.includes('Edom7'));
+  // close style: the SSA alto no longer pedals through the whole excerpt
+  H.setSong(fourPartSong({ notes: ode(), chords: odeChords(), harmonyStyle: 'close' }));
+  H.applyFormation('ssa');
+  H.generatePartsFromMelodyAndChords();
+  const closeAlto = sounding(H.getSong().parts[2]);
+  let run = 1, longest = 1;
+  for (let i = 1; i < closeAlto.length; i++){ run = closeAlto[i] === closeAlto[i - 1] ? run + 1 : 1; longest = Math.max(longest, run); }
+  check('close SSA Ode to Joy: alto moves, longest hold ' + longest + ' of ' + closeAlto.length + ' notes (' + closeAlto.join(',') + ')',
+    new Set(closeAlto).size >= 2 && longest < closeAlto.length);
+})();
+
 console.log('\n' + count + ' checks, ' + fails + ' failure(s).');
 process.exitCode = fails ? 1 : 0;

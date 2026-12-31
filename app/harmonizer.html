@@ -682,7 +682,7 @@
         <input type="text" id="composerInput" placeholder="" title="Composer / arranger">
       </div>
       <div class="sl-f">
-        <label for="keySelect">Key</label>
+        <label for="keySelect">調</label>
         <select id="keySelect"></select>
       </div>
       <div class="sl-f">
@@ -690,7 +690,7 @@
         <select id="transposeSelect" title="Move the whole song (every stave and chord) to another key of the same mode"></select>
       </div>
       <div class="sl-f">
-        <label for="staveCountSelect">Staves</label>
+        <label for="staveCountSelect">声部数</label>
         <select id="staveCountSelect" title="How many vocal parts to show as separate staves">
           <option value="1">1</option>
           <option value="2">2</option>
@@ -703,7 +703,24 @@
         </select>
       </div>
       <div class="sl-f">
-        <label for="timeSigNum">Time</label>
+        <label for="formationSelect">編成</label>
+        <select id="formationSelect" title="合唱の編成プリセット（声部と音部記号を一括適用）">
+          <option value="">カスタム</option>
+          <option value="sab">混声三部 (SAB)</option>
+          <option value="satb">混声四部 (SATB)</option>
+          <option value="ttbb">男声四部 (TTBB)</option>
+          <option value="ssa">女声三部 (SSA)</option>
+        </select>
+      </div>
+      <div class="sl-f">
+        <label for="rangePresetSelect">音域</label>
+        <select id="rangePresetSelect" title="声部生成と音域警告に使う音域プリセット">
+          <option value="adult">成人音域</option>
+          <option value="school">学校合唱音域</option>
+        </select>
+      </div>
+      <div class="sl-f">
+        <label for="timeSigNum">拍子</label>
         <input type="number" id="timeSigNum" min="1" max="32" value="4" style="width:42px;">
         <span>/</span>
         <select id="timeSigDen">
@@ -867,7 +884,7 @@
       <div class="acc-item" data-acc="chords">
         <button type="button" class="acc-strip" data-acc-toggle="chords">
           <span class="acc-dot chords"></span>
-          <span class="acc-title">Chords</span>
+          <span class="acc-title">コード</span>
           <span class="acc-summary" id="accSummaryChords"></span>
           <span class="acc-chev">&#9656;</span>
         </button>
@@ -879,14 +896,16 @@
           <select id="chordQualitySelect" title="Chord quality"></select>
         </div>
         <div class="grp">
-          <button id="suggestChordsBtn" class="accent" title="Guess one chord per measure from the key and melody">Suggest chords</button>
-          <button id="analyzeChordsBtn" class="accent" title="Work out the chords from the notes the staves already sing, beat by beat">Chords from voices</button>
+          <button id="estimateKeyBtn" class="accent" title="主旋律の音の分布から調を推定し、候補を提示">調を推定</button>
+          <span id="keyEstimateResults"></span>
+          <button id="suggestChordsBtn" class="accent" title="調と主旋律から小節ごとにコードを推測">コード候補</button>
+          <button id="analyzeChordsBtn" class="accent" title="各声部の音からコードを解析">声部からコード解析</button>
           <select id="analyzeResSelect" title="How finely to look for chord changes">
             <option value="beat">every beat</option>
             <option value="half">half measure</option>
             <option value="measure">every measure</option>
           </select>
-          <button id="clearChordsBtn" class="danger" title="Remove all chords">Clear chords</button>
+          <button id="clearChordsBtn" class="danger" title="コードを全て消す">コードを消す</button>
         </div>
         <div class="grp">
           <label style="font-size:12px;"><input type="checkbox" id="playChordsToggle" checked style="vertical-align:-2px;"> Play chords</label>
@@ -900,7 +919,7 @@
       <div class="acc-item" data-acc="staves">
         <button type="button" class="acc-strip" data-acc-toggle="staves">
           <span class="acc-dot staves"></span>
-          <span class="acc-title">Staves</span>
+          <span class="acc-title">編成・声部</span>
           <span class="acc-summary" id="accSummaryStaves"></span>
           <span class="acc-chev">&#9656;</span>
         </button>
@@ -2119,11 +2138,102 @@
     setStatus('Made "' + name + '" — you are now editing the copy; the original is still in the Song dropdown.');
   }
 
+  /* fork: chord suggestion as a small dynamic program over measures.
+   * The old greedy pass picked each measure's best-fitting diatonic triad in
+   * isolation, which produced static, functionless progressions (iii-ii-I-ii
+   * for Ode to Joy). Candidates now include diatonic seventh chords,
+   * secondary dominants (V/ii .. V/vi) and borrowed chords (iv, bVI, bVII in
+   * major; bII, dorian IV in minor), priced by style -- Traditional admits
+   * secondary dominants freely but borrows reluctantly, Close/Open borrow
+   * and add sevenths cheaply. A DP over measures scores melody fit plus
+   * functional root motion (ii-V, V-I, deceptive V-vi, a secondary dominant
+   * resolving to its target), penalises repeating the same chord measure
+   * after measure, and anchors the first/last measures on the tonic with a
+   * dominant approach at the penultimate measure. Suggestions only: every
+   * chord stays editable. */
+  function suggestChordCandidates(keyId, styleId){
+    var scale = diatonicScale(keyId);
+    var minor = /m$/.test(keyId);
+    var tonicPc = pitchClass(scale[0].letter, scale[0].accidental);
+    var triads = diatonicTriads(keyId);
+    var chromatic = styleId === 'hymn' ? { sec: -1.5, bor: -3.0, sev: -2.2 }
+                  : styleId === 'open' ? { sec: -1.3, bor: -1.8, sev: -0.5 }
+                  : { sec: -1.1, bor: -1.5, sev: -0.4 };
+    var out = [], seen = {};
+    function rootFor(letter, pc){
+      var acc = (((pc - LETTER_SEMITONE[letter]) % 12) + 18) % 12 - 6;
+      return Math.abs(acc) <= 1 ? { letter: letter, accidental: acc } : null;
+    }
+    function add(root, quality, degree, kind, target, prior){
+      if (!root) return;
+      var pc = pitchClass(root.letter, root.accidental);
+      var id = pc + ':' + quality;
+      var cand = { root: root, quality: quality, degree: degree, kind: kind, target: target, prior: prior, rootPc: pc };
+      if (seen[id] == null){ seen[id] = out.length; out.push(cand); }
+      else if (prior > out[seen[id]].prior) out[seen[id]] = cand;
+    }
+    triads.forEach(function(t){
+      var prior = t.degree === 6 ? -2.0 : (t.degree === 2 ? -1.2 : 0);   // vii(dim) and iii rarely carry a measure
+      add(t.root, t.quality, t.degree, 'dia', null, prior);
+    });
+    // diatonic sevenths: V7 everywhere, the rest where the style likes colour
+    add(triads[4].root, 'dom7', 4, 'dia', null, -0.2);
+    if (!minor){
+      add(triads[0].root, 'maj7', 0, 'dia', null, chromatic.sev);
+      add(triads[1].root, 'min7', 1, 'dia', null, chromatic.sev);
+      add(triads[3].root, 'maj7', 3, 'dia', null, chromatic.sev);
+      add(triads[5].root, 'min7', 5, 'dia', null, chromatic.sev);
+    } else {
+      add(triads[0].root, 'min7', 0, 'dia', null, chromatic.sev);
+      add(triads[3].root, 'min7', 3, 'dia', null, chromatic.sev);
+    }
+    // secondary dominants: root a fifth above the target degree's root
+    (minor ? [3, 4, 5] : [1, 2, 3, 4, 5]).forEach(function(target){
+      var targetPc = pitchClass(triads[target].root.letter, triads[target].root.accidental);
+      var letter = scale[(target + 4) % 7].letter;
+      add(rootFor(letter, (targetPc + 7) % 12), 'dom7', -1, 'sec', target,
+          chromatic.sec - (target === 3 && !minor ? 0.5 : 0));   // V/IV is just I7, the plainest of them
+    });
+    // borrowed chords
+    if (!minor){
+      add(rootFor(scale[3].letter, (tonicPc + 5) % 12), 'min', 3, 'bor', null, chromatic.bor);        // iv
+      add(rootFor(scale[5].letter, (tonicPc + 8) % 12), 'maj', 5, 'bor', null, chromatic.bor - 0.3);  // bVI
+      add(rootFor(scale[6].letter, (tonicPc + 10) % 12), 'maj', 6, 'bor', null, chromatic.bor - 0.3); // bVII
+    } else {
+      add(rootFor(scale[1].letter, (tonicPc + 1) % 12), 'maj', 1, 'bor', null, chromatic.bor);        // Neapolitan bII
+      add(rootFor(scale[3].letter, (tonicPc + 5) % 12), 'maj', 3, 'bor', null, chromatic.bor + 0.6);  // dorian IV
+    }
+    return out;
+  }
+  function suggestTransitionScore(prev, cur){
+    if (!prev) return 0;
+    if (prev.rootPc === cur.rootPc && prev.quality === cur.quality) return -3.0;   // same chord again: static
+    if (prev.rootPc === cur.rootPc) return -1.0;
+    var score = 0;
+    var fifth = ((cur.rootPc - prev.rootPc) % 12 + 12) % 12;
+    if (fifth === 5) score += 0.5;        // root falls a fifth: the engine of tonal motion
+    else if (fifth === 2 || fifth === 10) score += 0.2;
+    if (prev.kind === 'sec'){
+      return score + (cur.degree === prev.target && cur.kind === 'dia' ? 3.0 : -2.0);
+    }
+    if (cur.kind === 'sec') score += 0.4;  // setting up a tonicisation
+    if (prev.kind === 'bor'){
+      if (cur.degree === 0) score += 1.6;  // iv-I, bVII-I: the borrowed plagal pull
+      else if (cur.degree === 4 || cur.degree === 3) score += 0.8;
+      return score;
+    }
+    var FN = { '4>0':2.2, '4>5':1.2, '1>4':1.6, '3>4':1.4, '3>0':0.9, '5>1':1.2, '5>3':1.2,
+               '5>4':0.8, '0>3':0.7, '0>5':0.7, '0>1':0.7, '0>4':0.7, '2>5':1.2, '1>0':0.5,
+               '3>1':0.4, '4>3':-1.6, '4>1':-1.2, '2>3':0.6, '5>0':0.4, '1>5':0.4 };
+    var k = prev.degree + '>' + cur.degree;
+    if (FN[k] != null) score += FN[k];
+    return score;
+  }
   function suggestChords(){
     var spans = [];
     var cursor = 0;
     var lists = [song.notes];
-    song.parts.forEach(function(p){ if (isIndependentPart(p)) lists.push(p.notes); });   // v1.7: own-rhythm staves count too
+    song.parts.forEach(function(p){ if (isIndependentPart(p)) lists.push(p.notes); });
     lists.forEach(function(list){
       var at = 0;
       list.forEach(function(n){
@@ -2136,38 +2246,169 @@
     if (!spans.length) return [];
     var mList = measureList(cursor);
     var numMeasures = Math.max(1, mList.length);
-    var chords = [];
-
-    for (var m=0; m<numMeasures; m++){
+    var styleId = HARMONY_STYLES[song.harmonyStyle] ? song.harmonyStyle : 'close';
+    var candByKey = {};
+    var layers = [];
+    for (var m = 0; m < numMeasures; m++){
       var mStart = mList[m].start, mEnd = mStart + mList[m].len;
       var weight = {};
       spans.forEach(function(s){
-        var overlap = Math.min(s.end,mEnd) - Math.max(s.start,mStart);
-        if (overlap > 0) weight[s.pc] = (weight[s.pc]||0) + overlap;
+        var overlap = Math.min(s.end, mEnd) - Math.max(s.start, mStart);
+        if (overlap > 0) weight[s.pc] = (weight[s.pc] || 0) + overlap;
       });
-
-      var triads = diatonicTriads(keyAt(mStart));   // v2.12: the key in force in this measure
-      var bestScore = -Infinity, bestTriad = triads[0];
-      triads.forEach(function(triad){
-        var tones = chordToneMidis({root:triad.root, quality:triad.quality}, 3).map(function(mi){ return ((mi%12)+12)%12; });
-        var score = 0;
+      var keyId = keyAt(mStart);
+      if (!candByKey[keyId]) candByKey[keyId] = suggestChordCandidates(keyId, styleId);
+      var layer = candByKey[keyId].map(function(cand){
+        var tones = chordToneMidis({ root: cand.root, quality: cand.quality }, 3)
+          .map(function(mi){ return ((mi % 12) + 12) % 12; });
+        var fit = cand.prior;
         for (var pc in weight){
-          var w = weight[pc], pcNum = parseInt(pc,10);
-          if (pcNum === tones[0]) score += 3*w;
-          else if (pcNum === tones[1]) score += 2*w;
-          else if (pcNum === tones[2]) score += 1*w;
+          var w = weight[pc], pcNum = parseInt(pc, 10), idx = tones.indexOf(pcNum);
+          if (idx === 0) fit += 3 * w;
+          else if (idx === 1) fit += 2 * w;
+          else if (idx === 2) fit += 1 * w;
+          else if (idx === 3) fit += 1.4 * w;
+          else fit -= 0.7 * w;   // melody note the chord cannot explain
         }
-        if ((m===0 || m===numMeasures-1) && triad.degree===0) score += 1.5;
-        if (m===numMeasures-2 && triad.degree===4) score += 1.0;
-        if (triad.degree===0 || triad.degree===3 || triad.degree===4) score += 0.05;
-        if (score > bestScore){ bestScore = score; bestTriad = triad; }
+        if (m === 0) fit += cand.degree === 0 && cand.kind === 'dia' ? 3.0 : (cand.degree === 5 && cand.kind === 'dia' ? 0.6 : (cand.kind !== 'dia' ? -2.0 : 0));
+        if (m === numMeasures - 1 && numMeasures > 1) fit += cand.degree === 0 && cand.kind === 'dia' ? 5.0 : -2.0;
+        if (m === numMeasures - 2 && numMeasures > 2) fit += cand.degree === 4 ? 2.2 : (cand.degree === 1 ? 0.8 : (cand.degree === 3 ? 0.6 : 0));
+        return { cand: cand, fit: fit };
       });
-
-      var quality = bestTriad.quality;
-      if (m===numMeasures-2 && bestTriad.degree===4 && quality==='maj') quality = 'dom7';
-      chords.push({ id: uid(), beat: mStart, root: bestTriad.root, quality: quality });
+      layers.push(layer);
     }
-    return chords;
+    // DP: best total of fit + transition, one chord per measure
+    var dp = layers[0].map(function(e){ return e.fit; });
+    var back = [];
+    for (var mm = 1; mm < numMeasures; mm++){
+      var ndp = [], nb = [];
+      layers[mm].forEach(function(e, ci){
+        var best = -Infinity, bj = 0;
+        layers[mm - 1].forEach(function(pe, pj){
+          var v = dp[pj] + suggestTransitionScore(pe.cand, e.cand);
+          if (v > best){ best = v; bj = pj; }
+        });
+        ndp.push(best + e.fit); nb.push(bj);
+      });
+      dp = ndp; back.push(nb);
+    }
+    var pick = new Array(numMeasures), last = 0;
+    dp.forEach(function(v, i){ if (v > dp[last]) last = i; });
+    for (var q = numMeasures - 1; q >= 0; q--){
+      pick[q] = layers[q][last].cand;
+      if (q > 0) last = back[q - 1][last];
+    }
+    return pick.map(function(cand, i){
+      return { id: uid(), beat: mList[i].start, root: cand.root, quality: cand.quality };
+    });
+  }
+
+  /* =========================================================================
+   * fork: key estimation from the melody alone.
+   * Duration-weighted pitch-class histogram scored against the
+   * Krumhansl-Schmuckler key profiles for all 24 major/minor keys, with a
+   * small bonus for the first and last melody notes being the tonic (tunes
+   * overwhelmingly start/end there or on the dominant). Returns the top
+   * candidates; applying one sets song.key and fills chords via the
+   * existing suggestChords(), so estimation and chord suggestion chain.
+   * ========================================================================= */
+  var KEY_PROFILE_MAJOR = [6.35,2.23,3.48,2.33,4.38,4.09,2.52,5.19,2.39,3.66,2.29,2.88];
+  var KEY_PROFILE_MINOR = [6.33,2.68,3.52,5.38,2.60,3.53,2.54,4.75,3.98,2.69,3.34,3.17];
+  function keyIdForTonic(tonicPc, minor){
+    var best = null;
+    KEY_SIGNATURES.forEach(function(ks){
+      var id = minor ? ks.minor : ks.major;
+      if (keyTonic(id).pc === tonicPc && (!best || Math.abs(ks.sharps) < Math.abs(best.sharps))) best = { id: id, sharps: ks.sharps };
+    });
+    return best ? best.id : 'C';
+  }
+  function estimateKeyFromMelody(notes){
+    notes = notes || song.notes;
+    var hist = new Array(12).fill(0), total = 0, firstPc = null, lastPc = null, lastBeats = 0;
+    var beatPos = 0, beatsPerMeasure = (song.timeSig && song.timeSig.beats) || 4;
+    notes.forEach(function(n){
+      var b = noteBeats(n);
+      if (n.type === 'note'){
+        var pc = ((pitchClass(n.letter, n.accidental) % 12) + 12) % 12;
+        // fork: metrical accent -- a note on the downbeat says more about the
+        // key than a passing note, so it weighs half as much again
+        var w = b * (Math.abs(beatPos % beatsPerMeasure) < 1e-9 ? 1.5 : 1);
+        hist[pc] += w; total += w;
+        if (firstPc == null) firstPc = pc;
+        lastPc = pc; lastBeats = b;
+      }
+      beatPos += b;
+    });
+    if (!total) return [];
+    var cands = [];
+    for (var tonic = 0; tonic < 12; tonic++){
+      [['major', KEY_PROFILE_MAJOR], ['minor', KEY_PROFILE_MINOR]].forEach(function(pair){
+        var mode = pair[0], prof = pair[1], score = 0;
+        var scalePcs = (mode === 'major') ? [0,2,4,5,7,9,11] : [0,2,3,5,7,8,9,11];   // minor: natural + melodic/harmonic raised 6th/7th
+        for (var pc = 0; pc < 12; pc++){
+          var rel = ((pc - tonic) % 12 + 12) % 12;
+          score += (hist[pc] / total) * prof[rel];
+          if (scalePcs.indexOf(rel) < 0) score -= 1.2 * (hist[pc] / total);   // notes outside the key argue against it
+        }
+        /* fork: three features the bare profile misses, which together made
+         * the Ode to Joy opening (E E F G | G F E D, no C at all) read as
+         * D minor. (1) Tonic-triad share: how much of the tune sits on the
+         * tonic triad -- 5/8 of that excerpt is E/G (C major's third/fifth),
+         * only 3/8 is D/F (D minor's root/third). (2) A minor key whose
+         * raised leading tone never sounds is a weaker claim than the
+         * profile suggests. (3) Key-signature simplicity: between two keys
+         * the notes fit equally, prefer fewer sharps/flats. */
+        var triadThird = mode === 'major' ? 4 : 3;
+        var triadShare = (hist[tonic] + hist[(tonic + triadThird) % 12] + hist[(tonic + 7) % 12]) / total;
+        score += 0.5 * triadShare;
+        if (mode === 'minor' && hist[(tonic + 11) % 12] === 0) score -= 0.12;
+        if (hist[(tonic + 7) % 12] === 0) score -= 0.06;   // a key whose dominant never sounds
+        var sharps = 0;
+        KEY_SIGNATURES.forEach(function(ks){
+          if ((mode === 'minor' ? ks.minor : ks.major) === keyIdForTonic(tonic, mode === 'minor')) sharps = ks.sharps;
+        });
+        score -= 0.03 * Math.abs(sharps);
+        // fork: the final note argues for its tonic in proportion to how long
+        // it is held -- a quarter-note ending is a phrase comma, not a full stop
+        var finalWeight = Math.min(1, lastBeats / 2);
+        if (lastPc === tonic) score += 0.2 * finalWeight;
+        else if (lastPc === (tonic + 7) % 12) score += 0.06 * finalWeight;
+        if (firstPc === tonic) score += 0.08;
+        else if (firstPc === (tonic + 7) % 12) score += 0.03;
+        cands.push({ key: keyIdForTonic(tonic, mode === 'minor'), mode: mode, tonicPc: tonic, score: score });
+      });
+    }
+    cands.sort(function(a, b){ return b.score - a.score; });
+    // relative major/minor share a key signature; keep both but drop exact dup keys
+    var seen = {}, out = [];
+    cands.forEach(function(c){ if (!seen[c.key] && out.length < 3){ seen[c.key] = true; out.push(c); } });
+    return out;
+  }
+  function applyEstimatedKey(keyId){
+    if (!KEY_IDS[keyId]) return false;
+    song.key = keyId;
+    song.chords = suggestChords();
+    state.selectedChordId = null;
+    song.parts.forEach(clearGeneratedHarmony);
+    syncToolbarFromSong();
+    populateChordRootSelect();
+    populatePartsBar();
+    afterEdit();
+    setStatus('調を' + keyId + 'に設定し、コード候補を' + song.chords.length + '件入れました。確認して直してください。');
+    return true;
+  }
+  function renderKeyEstimateResults(cands){
+    var box = document.getElementById('keyEstimateResults');
+    if (!box) return;
+    box.innerHTML = '';
+    cands.forEach(function(c, i){
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = (i + 1) + '. ' + c.key + (c.mode === 'minor' ? '（短調）' : '（長調）');
+      b.title = 'この調を適用してコード候補を入れる';
+      b.addEventListener('click', function(){ applyEstimatedKey(c.key); });
+      box.appendChild(b);
+    });
   }
 
   /* =========================================================================
@@ -2432,6 +2673,8 @@
       endings: [],
       jumps: [],
       harmonyStyle: 'close', // Generate parts style preset: 'close' | 'hymn' | 'open' (v2.12)
+      formation: '',         // fork: choral formation preset id ('sab'|'satb'|'ttbb'|'ssa') or ''
+      rangePreset: 'adult',  // fork: 'adult' | 'school' voice-range preset
       recurMode: 'same',     // v2.34: repeated music -- 'same' | 'vary' | 'fresh'
       recurOff: [],          // v2.34: [{from, to}] beats -- repeats found but switched off in the report
       recurLinks: [],        // v2.34: [{src, dst, beats}] -- repeats linked by hand
@@ -3048,6 +3291,8 @@
     out.jumps = Array.isArray(s.jumps) ? s.jumps.filter(function(j){ return j && +j.beat >= 0 && JUMP_KINDS[j.kind]; })
       .map(function(j){ return { beat: +j.beat, kind: j.kind }; }).sort(byBeat) : [];
     out.harmonyStyle = (s.harmonyStyle === 'hymn' || s.harmonyStyle === 'open') ? s.harmonyStyle : 'close';
+    out.formation = CHORAL_FORMATIONS[s.formation] ? s.formation : '';
+    out.rangePreset = RANGE_PRESETS[s.rangePreset] ? s.rangePreset : 'adult';
     out.harmonyMotion = HARMONY_MOTIONS[s.harmonyMotion] ? s.harmonyMotion : 'some';   // v2.33
     out.recurMode = RECUR_MODES[s.recurMode] ? s.recurMode : 'same';   // v2.34
     out.recurOff = Array.isArray(s.recurOff) ? s.recurOff.filter(function(o){ return o && +o.to > +o.from && +o.from >= 0; }).map(function(o){ return { from: +o.from, to: +o.to }; }) : [];
@@ -6820,6 +7065,8 @@
     B2:  { label: 'Bass II',     clef: 'bass' }
   };
   var PART_ROLE_ORDER = ['D', 'S', 'S2', 'A', 'A2', 'T', 'T2', 'Bar', 'B', 'B2'];
+  // fork: Japanese display labels for the part dropdown (export names stay English)
+  var PART_ROLE_LABELS_JA = { D:'デスカント', S:'ソプラノ', S2:'ソプラノ2', A:'アルト', A2:'アルト2', T:'テナー', T2:'テナー2', Bar:'バリトン', B:'バス', B2:'バス2' };
   var MAX_STAVES = 8;
 
   // Default part(s) for each stave count. 3 staves defaults to "SAB" (Soprano/Alto/Bass) -- a
@@ -6849,6 +7096,64 @@
   // buttons if one needs adjusting. Reversible: switching the melody line back restores the
   // original octaves exactly.
   var PART_OCTAVE_SHIFT = { D: 0, S: 0, S2: 0, A: 0, A2: 0, T: 0, T2: 0, Bar: -2, B: -2, B2: -2 };
+
+  /* =========================================================================
+   * fork (tatudrag0n/harmonizer): Japanese school-choir formations.
+   * A formation preset sets every stave's role and clef in one action; the
+   * melody moves to the top stave (octave-translated like setMelodyPart).
+   * Hand-written notes on staves that survive are kept; generated harmony
+   * is cleared because it was voiced for the old formation.
+   * ========================================================================= */
+  var CHORAL_FORMATIONS = {
+    sab:  { label: '混声三部 (SAB)',  roles: ['S', 'A', 'B'] },
+    satb: { label: '混声四部 (SATB)', roles: ['S', 'A', 'T', 'B'] },
+    ttbb: { label: '男声四部 (TTBB)', roles: ['T', 'T2', 'Bar', 'B'] },
+    ssa:  { label: '女声三部 (SSA)',  roles: ['S', 'S2', 'A'] }
+  };
+  var CHORAL_FORMATION_ORDER = ['sab', 'satb', 'ttbb', 'ssa'];
+  function currentFormationId(){
+    var roles = song.parts.map(function(p){ return p.role; }).join(',');
+    for (var i = 0; i < CHORAL_FORMATION_ORDER.length; i++){
+      var id = CHORAL_FORMATION_ORDER[i];
+      if (CHORAL_FORMATIONS[id].roles.join(',') === roles) return id;
+    }
+    return '';
+  }
+  function applyFormation(id){
+    var f = CHORAL_FORMATIONS[id];
+    if (!f) return false;
+    var oldMelody = melodyPart();
+    var oldRole = oldMelody ? oldMelody.role : 'S';
+    var current = song.parts.slice();
+    var next = f.roles.map(function(role, i){
+      var part = current[i] || { id: uid(), instrument: 'Piano' };
+      part.role = role;
+      part.clef = PART_ROLES[role].clef;
+      return part;
+    });
+    song.parts = next;
+    song.formation = id;
+    clearSelection();
+    next.forEach(clearGeneratedHarmony);
+    // The tune (song.notes) sits on the top stave of the formation. If that
+    // stave carried hand-written notes of its own, hand them to the stave
+    // that used to carry the tune (when it survives) instead of dropping them.
+    var top = next[0];
+    if (Array.isArray(top.notes) && top.notes.some(function(n){ return n.type === 'note'; })){
+      var heir = (oldMelody && oldMelody.id !== top.id && next.indexOf(oldMelody) >= 0 && !Array.isArray(oldMelody.notes)) ? oldMelody : null;
+      if (heir) heir.notes = top.notes;
+    }
+    delete top.notes;
+    delete top.generatedNotes; delete top.generatedNotesEdited; delete top._generated;
+    var delta = (PART_OCTAVE_SHIFT[top.role] || 0) - (PART_OCTAVE_SHIFT[oldRole] || 0);
+    if (delta !== 0) song.notes.forEach(function(n){ if (n.type === 'note'){ n.octave += delta; if (n.divisi) n.divisi.octave += delta; } });
+    song.melodyPartId = top.id;
+    populatePartsBar();
+    syncToolbarFromSong();
+    afterEdit();
+    setStatus('編成を' + f.label + 'にしました。「パート生成」で各声部を生成できます。');
+    return true;
+  }
 
   function findPart(id){
     for (var i=0;i<song.parts.length;i++) if (song.parts[i].id === id) return song.parts[i];
@@ -7078,12 +7383,16 @@
     planingCost: 0,         // all upper voices moving in lockstep twice running (close harmony: idiomatic)
     susBonus: -0.8,         // reward for a prepared-and-resolved suspension (more at cadences)
     // v2.32: the refine pass's line costs (see refineVoices)
-    holdFree: 3,            // chord changes a voice may sit through on one pitch before it costs
-    holdCost: 3,            // ...then per further chord change
+    staticCost: 0,          // fork: charging per chord change here flips voicings the repeat-copy
+                            // refine relies on (logic test: locked edit echoes into the repeat);
+                            // close pedals are instead charged in refine via holdFree/holdCost
+    holdFree: 2,            // fork: was 3 -- two chord changes on one pitch is a common tone, three is a pedal
+    holdCost: 3.5,          // fork: was 3
     zigzagCost: 1.8,        // each x-y-x back-and-forth after the first in a span
     rangeWeight: 3,         // a line cramped into a 2nd/3rd for a whole phrase (or spread past a 10th)
     shadowCost: 1.5,        // per move beyond two shadowing the melody in 3rds/6ths (close harmony likes some)
     climaxCost: 1.5,        // per extra high point in a phrase
+    archCost: 0.6,          // fork: inner voices cresting together / at the phrase edge (see refineVoices)
     shareCost: 0.9,         // inner voices' share of the motion in a phrase
     crossCost: 4,           // two inner voices crossing (a voice exchange), per note
     // v2.38: the other partwriting checks (see findPartwritingIssues)
@@ -7114,10 +7423,10 @@
     leapRecovery: 1.4,
     planingCost: 2.5,       // parallel "blocks" of the whole texture are a fault in hymn style
     susBonus: -0.3,         // mostly the classic 4-3 at a cadence
-    holdFree: 4, holdCost: 1.8, zigzagCost: 1.5,   // v2.32: common tones held are a virtue here, within reason
-    rangeWeight: 2.4, shadowCost: 2.1, climaxCost: 1.2, shareCost: 0.75,
+    staticCost: 0.7, holdFree: 3, holdCost: 2.6, zigzagCost: 1.5,   // fork: common tones are a virtue, a whole-song pedal is not
+    rangeWeight: 2.4, shadowCost: 2.1, climaxCost: 1.2, shareCost: 0.75, archCost: 0.6,   // fork
     crossCost: 7,           // crossings are rare in hymn style
-    contraryCost: 12, overlapCost: 6, xrelCost: 6, aug2Cost: 12   // v2.38
+    contraryCost: 12, overlapCost: 10, xrelCost: 9, aug2Cost: 12   // v2.38
   };
 
   // v2.12: Open / wide -- open-position voicing: the upper voices spread out (a fifth to a tenth
@@ -7140,7 +7449,7 @@
     leapRecovery: 1,
     planingCost: 1.2,
     susBonus: -0.5,
-    holdFree: 3, holdCost: 3, zigzagCost: 1.8, rangeWeight: 3, shadowCost: 2.4, climaxCost: 1.5, shareCost: 0.9, crossCost: 5,   // v2.32
+    staticCost: 0.9, holdFree: 3, holdCost: 3, zigzagCost: 1.8, rangeWeight: 3, shadowCost: 2.4, climaxCost: 1.5, shareCost: 0.9, crossCost: 5, archCost: 0.7,   // v2.32 + fork archCost
     contraryCost: 8, overlapCost: 3, xrelCost: 4, aug2Cost: 8   // v2.38
   };
 
@@ -7270,6 +7579,19 @@
   // clef's own -12 built-in shift. Roughly C4-A5 / G3-D5 / C3-G4 / E2-C4. Kept as v2.4 had them
   // (decision: standard ranges, with Baritone available as a separate low part).
   var VOICE_RANGE_SOUNDING = { D:[67,88], S:[60,81], S2:[58,79], A:[55,74], A2:[53,72], T:[48,67], T2:[46,65], Bar:[43,62], B:[40,60], B2:[38,57] };
+  /* fork: switchable range presets. 'school' narrows the adult a-cappella
+   * ranges to what a Japanese school choir can sing comfortably all the
+   * way through a piece (no extreme top notes, basses not below F2). */
+  var RANGE_PRESETS = {
+    adult:  { label: '成人音域', ranges: VOICE_RANGE_SOUNDING },
+    school: { label: '学校合唱音域', ranges: { D:[65,79], S:[60,81], S2:[58,79], A:[55,72], A2:[53,70], T:[48,67], T2:[46,65], Bar:[43,60], B:[41,58], B2:[39,56] } }
+  };
+  var RANGE_PRESET_ORDER = ['adult', 'school'];
+  function currentRangePresetId(){ return RANGE_PRESETS[song.rangePreset] ? song.rangePreset : 'adult'; }
+  function voiceRange(role){
+    var preset = RANGE_PRESETS[currentRangePresetId()];
+    return preset.ranges[role] || VOICE_RANGE_SOUNDING[role] || VOICE_RANGE_SOUNDING.A;
+  }
   var ROLE_RANK = { D:-1, S:0, S2:0.5, A:1, A2:1.5, T:2, T2:2.5, Bar:2.75, B:3, B2:3.5 }; // lower = higher voice, for top-down spacing/crossing checks
 
   function chordAtBeat(beat){
@@ -7715,6 +8037,10 @@
       pv[i] = p; cv[i] = c;
       if (p==null || c==null) continue;
       cost += voiceMotionCost(c-p) * ms;
+      // fork: sitting on one pitch through a chord change is fine once (a common
+      // tone), but charged every time so a voice does not pedal through a whole
+      // song just because holding is free (the SSA alto problem)
+      if (c === p && prevEvent.chord !== curEvent.chord) cost += (style.staticCost || 0);
     }
     pv[n] = prevEvent.melodySounding; cv[n] = curEvent.melodySounding;
     pv[n+1] = prevEvent.bassSounding; cv[n+1] = curEvent.bassSounding;
@@ -7798,16 +8124,20 @@
   function bassEventCost(o, ev, range0, cadEv, tessRange, room){
     if (ev.bassIsMelody) return 0;   // v2.37: the tune is the bass -- it is what it is
     var c = tessituraCost(o.pitch, tessRange || range0);
+    // fork: a bass line that climbs into the tenor register (SAB bass on G3)
+    // loses the foundation; charge per semitone above an octave over the floor
+    if (o.pitch > range0[0] + 12) c += (o.pitch - (range0[0] + 12)) * 0.8;
     // v2.18: root position wanted at every cadence (most at the end), and on the chord before it
     var isFinal = !!(cadEv && cadEv.cadence === 2);
-    var cadPenalty = (cadEv && cadEv.cadence === 1) ? 4 : ((cadEv && cadEv.preCadence && cadEv.chordInfo.isDominantFn) ? 1.5 : 0);
+    var cadPenalty = (cadEv && cadEv.cadence === 1) ? 10 : ((cadEv && cadEv.preCadence && cadEv.chordInfo.isDominantFn) ? 1.5 : 0);
     if (cadPenalty && o.role !== 'root') c += cadPenalty;
-    if (o.pitch < range0[0] || o.pitch > range0[1]) c += 2;
+    if (o.pitch < range0[0]) c += 2 + (range0[0] - o.pitch) * 3;   // fork: leaving the range costs per semitone
+    else if (o.pitch > range0[1]) c += 2 + (o.pitch - range0[1]) * 3;
     if (o.role === 'root') c += 0;
     else if (o.role === 'fifth') c += ev.cad64 ? 1 : 6;   // v2.31: 6/4 only as a cadential 6/4
     else if (o.role === 'third') c += 1.5;                // v2.31: first inversion cheaper than second
     else if (o.role === 'seventh') c += 4;
-    if (isFinal && o.role !== 'root') c += 6;
+    if (isFinal && o.role !== 'root') c += 25;   // fork: the last bass note is the tonic, not the third
     var pc = ((o.pitch%12)+12)%12;
     if (ev.chordInfo.leadingTonePc != null && pc === ev.chordInfo.leadingTonePc) c += 3;
     // v2.31: with the melody above the bass, keep the bass below it and leave room for the voices
@@ -7896,7 +8226,7 @@
   }
 
   function planBass(events, bassPart, lockedBassByEvent, style, room){
-    var range0 = VOICE_RANGE_SOUNDING[bassPart.role] || VOICE_RANGE_SOUNDING.B;
+    var range0 = voiceRange(bassPart.role);
     var range = [range0[0]-2, range0[1]+2];
     var N = events.length;
     var candSets = new Array(N);
@@ -7956,7 +8286,7 @@
       if (slot.id === mPart.id){ states.forEach(function(st){ st.ceiling = melodySounding; st.ceilKind = 'm'; }); return; }
       if (slot.id === bassPart.id){ states.forEach(function(st){ st.ceiling = bassSounding; st.ceilKind = 'b'; }); return; }
       var role = slot.role;
-      var range0 = VOICE_RANGE_SOUNDING[role] || VOICE_RANGE_SOUNDING.A;
+      var range0 = voiceRange(role);
       var range = [range0[0]-2, range0[1]+2];
       var lockedPc = (lockedByPart[slot.id] || {})[eventIdx];
       var forcedP = forced ? forced[slot.id] : null;
@@ -7990,7 +8320,8 @@
             if (si < mIdx && (cand < melodySounding || cand - melodySounding > (style.maxUpperGap || 12) * (mIdx - si))) return;
             var c = st.cost + tessituraCost(cand, styleRange(range0, role, style));
             if (crossed) c += (style.crossCost != null ? style.crossCost : 4) + (cand - localCeiling);
-            if (cand < range0[0] || cand > range0[1]) c += 2;
+            if (cand < range0[0]) c += 2 + (range0[0] - cand) * 3;
+            else if (cand > range0[1]) c += 2 + (cand - range0[1]) * 3;
             if (opt.sus){
               // a suspension stands in for the chord tone it resolves to; nobody else may sound that note now
               if (covered[opt.role]) return;
@@ -8222,7 +8553,9 @@
     // v2.31: how much room the voices between melody and bass need, and where a cadential 6/4 is
     var mRank = fullSlots.indexOf(mPart), bRank = fullSlots.indexOf(bassPart);
     var between = bRank - mRank - 1;
-    var room = { melodyAbove: mRank < bRank, minSpan: between > 0 ? 6 + 3 * between : 0 };
+    // fork: 3 semitones per voice gap is enough room; the old 6+3n forced the
+    // bass of a narrow formation (TTBB, tune sounding around E3) below its range
+    var room = { melodyAbove: mRank < bRank, minSpan: between > 0 ? 3 * (between + 1) : 0 };
     events.forEach(function(ev, e){
       var ci = ev.chordInfo, k = e + 1;
       while (k < events.length && events[k].chord === ev.chord) k++;
@@ -8549,7 +8882,7 @@
     var P = P0.map(function(a){ var o = {}; for (var k in a) o[k] = a[k]; return o; });
     var roleOf = {}; ctx.others.forEach(function(p){ roleOf[p.id] = p.role; });
     var rangeOf = {};
-    ids.forEach(function(id){ var r0 = VOICE_RANGE_SOUNDING[roleOf[id]] || (id === bassId ? VOICE_RANGE_SOUNDING.B : VOICE_RANGE_SOUNDING.A); rangeOf[id] = [r0[0] - 2, r0[1] + 2]; });
+    ids.forEach(function(id){ var r0 = voiceRange(roleOf[id]); rangeOf[id] = [r0[0] - 2, r0[1] + 2]; });
     function pcOf(p){ return ((p % 12) + 12) % 12; }
     function isFixed(e, id){ return !!fixed[e] && fixed[e][id] != null; }
     function up(e){ var a = {}; upIds.forEach(function(id){ a[id] = P[e][id]; }); return a; }
@@ -8709,7 +9042,8 @@
     voicing: 'better spacing or doubling', motion: 'smoother voice leading', bass: 'a better bass line',
     hold: 'breaks up a long held note', range: 'gives the line more shape', climax: 'one clear high point in the phrase',
     shadow: 'less shadowing of the melody', zigzag: 'less back-and-forth', share: 'shares the motion between the voices', cross: 'uncrosses the voices',
-    repeat: 'the same as where this music came before'   // v2.34
+    repeat: 'the same as where this music came before',   // v2.34
+    arch: 'staggers the inner voices\' high points'   // fork
   };
 
   // P: one {partId: sounding pitch} per event for every written voice (upper voices + bass).
@@ -8721,20 +9055,21 @@
     var P = P0.map(function(a){ var o = {}; for (var k in a) o[k] = a[k]; return o; });
     function knob(name, def){ return style[name] != null ? style[name] : def; }
     var W = { holdFree: knob('holdFree', 3), hold: knob('holdCost', 3), range: knob('rangeWeight', 3),
-      shadow: knob('shadowCost', 2), climax: knob('climaxCost', 1.5), share: knob('shareCost', 0.9), zigzag: knob('zigzagCost', 1.8) };
+      shadow: knob('shadowCost', 2), climax: knob('climaxCost', 1.5), share: knob('shareCost', 0.9), zigzag: knob('zigzagCost', 1.8),
+      arch: knob('archCost', 1) };   // fork
     // Weights were set against the example songs (tests/partwriting-metrics.js): at these, the
     // line faults above drop by most of the way while the chord and voice-leading costs stay
     // within a few percent of the unrefined draft. BASS_W: the bass line was planned on its own
     // terms first, so the refine pass trades against it reluctantly.
     var BASS_W = 2.5;
-    var LINE_SLACK = 3 * W.hold + 2 * W.range + W.shadow + W.zigzag + W.climax;   // generous bound on what one note can gain   // the bass line was planned on its own terms first; the refine pass trades against it reluctantly
+    var LINE_SLACK = 3 * W.hold + 2 * W.range + W.shadow + W.zigzag + W.climax + 2 * W.arch;   // fork: + arch   // generous bound on what one note can gain   // the bass line was planned on its own terms first; the refine pass trades against it reluctantly
     var roleOf = {}; ctx.others.forEach(function(p){ roleOf[p.id] = p.role; });
     var rangeOf = {};
     ids.forEach(function(id){
-      var r0 = VOICE_RANGE_SOUNDING[roleOf[id]] || (id === bassId ? VOICE_RANGE_SOUNDING.B : VOICE_RANGE_SOUNDING.A);
+      var r0 = voiceRange(roleOf[id]);
       rangeOf[id] = [r0[0] - 2, r0[1] + 2];
     });
-    var bassRange0 = VOICE_RANGE_SOUNDING[ctx.bassPart.role] || VOICE_RANGE_SOUNDING.B;
+    var bassRange0 = voiceRange(ctx.bassPart.role);
     var bassTess = styleRange(bassRange0, ctx.bassPart.role, style);
     var upOrder = upIds.slice().sort(function(a, b){ return (ROLE_RANK[roleOf[a]] || 0) - (ROLE_RANK[roleOf[b]] || 0); });
     // Lines are judged over spans: phrases, with short ones (a breath, a one-chord phrase) joined
@@ -8781,7 +9116,7 @@
     function phraseCost(pi, acc){
       var a = phrases[pi][0], b = phrases[pi][1], cc = 0, e;
       for (e = a + 1; e <= b; e++) if (events[e].chordChanged) cc++;
-      var movesBy = [];
+      var movesBy = [], peakAt = [];   // fork: where each inner voice crests, for the arch cost
       ids.forEach(function(id){
         var isB = id === bassId, wB = isB ? 0.4 : 1, run = 0, sh = 0, lo = Infinity, hi = -Infinity, moves = 0, lastFrom = null, zz = 0;
         for (var x = a; x <= b; x++){
@@ -8804,6 +9139,26 @@
         }
         if (cc >= 4){
           var span = hi - lo;
+          if (!isB && span >= 3){
+            // fork: a melodic arch crests once, inside the phrase, and inner
+            // voices crest at different moments -- all of them peaking on the
+            // same chord (or right at the phrase edge) reads as a block, not
+            // as independent lines. Direction reversals beyond the one arch
+            // turn are charged gently; x-y-x zig-zag is already charged above.
+            var pk = a;
+            for (var y0 = a; y0 <= b; y0++) if (P[y0][id] === hi){ pk = y0; break; }
+            peakAt.push(pk);
+            if (pk === a || pk === b) acc.arch += 0.6 * W.arch;
+            var lastDir = 0, reversals = 0;
+            for (var y1 = a + 1; y1 <= b; y1++){
+              var dd = P[y1][id] - P[y1 - 1][id];
+              if (!dd) continue;
+              var dir = dd > 0 ? 1 : -1;
+              if (lastDir && dir !== lastDir) reversals++;
+              lastDir = dir;
+            }
+            if (reversals > 2) acc.arch += (reversals - 2) * 0.5 * W.arch;
+          }
           if (span <= 2) acc.range += 4 * W.range * wB; else if (span <= 4) acc.range += 1.5 * W.range * wB;
           if (!isB){
             if (span > 16) acc.range += (span - 16) * 0.5 * W.range;
@@ -8814,6 +9169,10 @@
         }
         if (!isB) movesBy.push(moves);
       });
+      // fork: coincident inner-voice crests
+      for (var pi2 = 0; pi2 < peakAt.length; pi2++)
+        for (var pj2 = pi2 + 1; pj2 < peakAt.length; pj2++)
+          if (peakAt[pi2] === peakAt[pj2]) acc.arch += W.arch;
       if (movesBy.length >= 2){
         var mx = Math.max.apply(null, movesBy), mn = Math.min.apply(null, movesBy);
         if (mx - mn > 2) acc.share += (mx - mn - 2) * W.share;
@@ -8826,7 +9185,7 @@
       }
     }
     function windowCost(a, b, withBass, verts, localOnly){
-      var acc = { voicing: 0, motion: 0, bass: 0, hold: 0, range: 0, shadow: 0, climax: 0, zigzag: 0, share: 0, cross: 0, repeat: 0 }, e;
+      var acc = { voicing: 0, motion: 0, bass: 0, hold: 0, range: 0, shadow: 0, climax: 0, zigzag: 0, share: 0, cross: 0, repeat: 0, arch: 0 }, e;   // fork: arch
       if (RP) acc.repeat = repeatCost(a, b);
       for (e = a; e <= b; e++) acc.voicing += verts[e - a];
       for (e = Math.max(1, a); e <= Math.min(N - 1, b + 1); e++) acc.motion += upPair(e);
@@ -9298,7 +9657,7 @@
         sk.pitch = sk.pitch.map(function(x){ if (x != null) last = x; return x != null ? x : last; });
         var first = null; sk.pitch.forEach(function(x){ if (first == null && x != null) first = x; });
         sk.pitch = sk.pitch.map(function(x){ return x != null ? x : first; });
-        if (first == null){ var rg = VOICE_RANGE_SOUNDING[p.role] || VOICE_RANGE_SOUNDING.A; first = Math.round((rg[0] + rg[1]) / 2); sk.pitch = sk.pitch.map(function(){ return first; }); }
+        if (first == null){ var rg = voiceRange(p.role); first = Math.round((rg[0] + rg[1]) / 2); sk.pitch = sk.pitch.map(function(){ return first; }); }
         sk.ok = true; sk.onGrid = false;
       }
       if (!sk.ok){ missing.push(p); return; }
@@ -9437,7 +9796,7 @@
     var share = level === 'more' ? 0.28 : (hymnish ? 0.14 : 0.18);
     var roleOf = {}; ctx.others.forEach(function(p){ roleOf[p.id] = p.role; });
     var rangeOf = {};
-    ids.forEach(function(id){ var r0 = VOICE_RANGE_SOUNDING[roleOf[id]] || VOICE_RANGE_SOUNDING.A; rangeOf[id] = [r0[0] - 2, r0[1] + 2]; });
+    ids.forEach(function(id){ var r0 = voiceRange(roleOf[id]); rangeOf[id] = [r0[0] - 2, r0[1] + 2]; });
     function isFixed(e, id){ return !!fixed[e] && fixed[e][id] != null; }
     function contiguous(e){ return e + 1 < N && events[e].restAfter < 1e-6 && Math.abs(events[e+1].beat - (events[e].beat + events[e].dur)) < 1e-6; }
     function allowed(e, asc){
@@ -10159,7 +10518,7 @@
   // v2.37: the K best lines that start on different notes, each {pitches, cost} -- runSection
   // writes the voices under each and keeps the one whose whole texture costs least
   function planTopLineOptions(part, moments, fill, prevP, nextP, K){
-    var range = VOICE_RANGE_SOUNDING[part.role] || VOICE_RANGE_SOUNDING.S;
+    var range = voiceRange(part.role);
     var stay = fill === 'held' ? 0 : (fill === 'beat' ? 0.25 : 0.35);
     function motion(p, q){
       var d = Math.abs(p - q);
@@ -10642,7 +11001,7 @@
         var src = sliceNotes(partNotes(old) || [], lo, hi, true);
         var pitches = src.filter(function(n){ return n.type === 'note'; }).map(function(n){ return soundingSemitoneOfNote(n, from.clef); });
         if (pitches.length){
-          var range = VOICE_RANGE_SOUNDING[to.role] || VOICE_RANGE_SOUNDING.S, best = 0, bestC = Infinity;
+          var range = voiceRange(to.role), best = 0, bestC = Infinity;
           // the usual octave between women's and men's voices (a soprano tune goes down an octave for
           // the tenors), unless it won't fit
           var low = function(role){ return /^(T|Bar|B)/.test(role); };
@@ -11029,7 +11388,7 @@
   function midiName(m){ var sp = spellSemitone(m, 0); return sp.letter + (sp.accidental === 1 ? '\u266F' : (sp.accidental === -1 ? '\u266D' : '')) + sp.octave; }
   // 0 inside, +1 above, -1 below the voice's comfortable range (sounding pitch)
   function rangeStatus(role, sounding){
-    var r = VOICE_RANGE_SOUNDING[role];
+    var r = voiceRange(role);
     if (!r) return 0;
     return sounding > r[1] ? 1 : (sounding < r[0] ? -1 : 0);
   }
@@ -11038,7 +11397,7 @@
     var snd = midiNumber(pitch.letter, pitch.accidental, pitch.octave) + (CLEF_SOUNDING_SHIFT[part.clef] || 0);
     var st = rangeStatus(part.role, snd);
     if (!st) return null;
-    var r = VOICE_RANGE_SOUNDING[part.role], label = (PART_ROLES[part.role] || PART_ROLES.S).label;
+    var r = voiceRange(part.role), label = (PART_ROLES[part.role] || PART_ROLES.S).label;
     return (st > 0 ? 'Above' : 'Below') + ' the ' + label + '\u2019s comfortable range (' + midiName(r[0]) + '\u2013' + midiName(r[1]) +
       (part.clef === 'tenor8va' ? ', sounding' : '') + ')';
   }
@@ -14696,6 +15055,8 @@
     document.getElementById('keySelect').value = song.key;
     populateTransposeSelect();
     document.getElementById('staveCountSelect').value = song.parts.length;
+    var fsEl = document.getElementById('formationSelect'); if (fsEl) fsEl.value = currentFormationId();
+    var rpEl = document.getElementById('rangePresetSelect'); if (rpEl) rpEl.value = currentRangePresetId();
     document.getElementById('timeSigNum').value = song.timeSig.beats;
     document.getElementById('timeSigDen').value = song.timeSig.unit;
     document.getElementById('barlinesToggle').checked = song.showBarlines;
@@ -14746,14 +15107,14 @@
       genBtn.className = 'accent';
       genBtn.id = 'generatePartsBtn';
       genBtn.title = 'Fill in the other staves from the melody + chords (in the style chosen beside it; each voice with its own held notes)';
-      genBtn.textContent = 'Generate parts';
+      genBtn.textContent = 'パート生成';
       genBtn.addEventListener('click', function(){ runBusy('Generating parts…', generatePartsFromMelodyAndChords); });
       genGrp.appendChild(genBtn);
       // v2.32: Refine parts -- work over the parts as they stand (after hand edits too)
       var refBtn = document.createElement('button');
       refBtn.id = 'refinePartsBtn';
       refBtn.title = 'Work over the written parts as lines: break up long held notes, give each voice some shape, trade notes between voices. Locked notes stay; Undo puts it back.';
-      refBtn.textContent = 'Refine parts';
+      refBtn.textContent = '声部を整える';
       refBtn.addEventListener('click', function(){ runBusy('Refining the parts…', refinePartsNow); });
       genGrp.appendChild(refBtn);
       // v2.12: style preset for Generate parts, saved with the song
@@ -14819,7 +15180,7 @@
     table.className = 'parts-table';
     var head = document.createElement('div');
     head.className = 'parts-head';
-    ['Stave', 'Voice part', 'Clef', 'Instrument label', '', '', '', '', 'Divisi'].forEach(function(t){
+    ['五線', '声部', '音部記号', '楽器・音色', '', '', '', '', 'Divisi'].forEach(function(t){
       var c = document.createElement('div'); c.className = 'pcell'; c.textContent = t; head.appendChild(c);
     });
     table.appendChild(head);
@@ -14834,7 +15195,7 @@
           cMel = cell('pc-mel'), cOwn = cell('pc-own'), cLock = cell('pc-lock'), cPlay = cell('pc-play'), cDiv = cell('pc-div');
 
       var label = document.createElement('span');
-      label.textContent = 'Stave ' + (i+1);
+      label.textContent = '第' + (i+1) + '声部';
       if (Array.isArray(part.generatedNotes) || part._generated){
         var tag = document.createElement('span');
         tag.className = 'gen-tag'; tag.textContent = 'generated';
@@ -14848,7 +15209,7 @@
       roleSel.title = 'Part';
       PART_ROLE_ORDER.forEach(function(r){
         var o = document.createElement('option');
-        o.value = r; o.textContent = PART_ROLES[r].label;
+        o.value = r; o.textContent = PART_ROLE_LABELS_JA[r] || PART_ROLES[r].label;
         if (r === part.role) o.selected = true;
         roleSel.appendChild(o);
       });
@@ -14856,7 +15217,7 @@
 
       var clefSel = document.createElement('select');
       clefSel.title = 'Clef';
-      [['treble','Treble'], ['tenor8va','Tenor (treble, 8 lower)'], ['bass','Bass']].forEach(function(pair){
+      [['treble','ト音記号'], ['tenor8va','ト音記号（8下）'], ['bass','ヘ音記号']].forEach(function(pair){
         var o = document.createElement('option');
         o.value = pair[0]; o.textContent = pair[1];
         if (pair[0] === part.clef) o.selected = true;
@@ -14865,7 +15226,7 @@
       clefSel.addEventListener('change', function(){
         part.clef = clefSel.value;
         clearGeneratedHarmony(part); // stale -- was pitched for the old clef's range/transposition
-        label.textContent = 'Stave ' + (i+1); // populatePartsBar() isn't re-run here, so patch the "(generated)" suffix directly
+        label.textContent = '第' + (i+1) + '声部'; // populatePartsBar() isn't re-run here, so patch the "(generated)" suffix directly
         afterEdit();
       });
       cClef.appendChild(clefSel);
@@ -14899,7 +15260,7 @@
         part.clef = PART_ROLES[part.role].clef;
         clefSel.value = part.clef;
         clearGeneratedHarmony(part); // stale -- was pitched for the old role's range/doubling rules
-        label.textContent = 'Stave ' + (i+1);
+        label.textContent = '第' + (i+1) + '声部';
         afterEdit();
       });
 
@@ -14912,7 +15273,7 @@
       radio.title = 'Make this part the melody line';
       radio.addEventListener('change', function(){ if (radio.checked) setMelodyPart(part.id); });
       melodyLabel.appendChild(radio);
-      melodyLabel.appendChild(document.createTextNode('Melody'));
+      melodyLabel.appendChild(document.createTextNode('主旋律'));
       cMel.appendChild(melodyLabel);
 
       if (part.id !== song.melodyPartId){
@@ -14928,21 +15289,21 @@
           else if (makePartLinked(part.id) === false) ownCheck.checked = true;
         });
         ownLabel.appendChild(ownCheck);
-        ownLabel.appendChild(document.createTextNode('Own rhythm'));
+        ownLabel.appendChild(document.createTextNode('独立リズム'));
         cOwn.appendChild(ownLabel);
 
         var lockedN = partLockedCount(part);
         if (lockedN > 0){
           var unlockBtn = document.createElement('button');
           unlockBtn.type = 'button'; unlockBtn.style.fontSize = '11px';
-          unlockBtn.textContent = 'Unlock all (' + lockedN + ')';
+          unlockBtn.textContent = '固定を全て解除 (' + lockedN + ')';
           unlockBtn.title = 'Unlock every locked note in this stave, so the next Generate parts can rewrite them too';
           unlockBtn.addEventListener('click', function(){ setAllLockedInPart(part.id, false); afterEdit(); populatePartsBar(); });
           cLock.appendChild(unlockBtn);
         } else if (partNotes(part.id) && partNotes(part.id).length){
           var lockBtn3 = document.createElement('button');
           lockBtn3.type = 'button'; lockBtn3.style.fontSize = '11px';
-          lockBtn3.textContent = 'Lock all';
+          lockBtn3.textContent = '全て固定';
           lockBtn3.title = 'Lock every note in this stave, so Generate parts leaves it untouched';
           lockBtn3.addEventListener('click', function(){ setAllLockedInPart(part.id, true); afterEdit(); populatePartsBar(); });
           cLock.appendChild(lockBtn3);
@@ -14958,7 +15319,7 @@
       playCheck.title = 'Include this stave when playing';
       playCheck.addEventListener('change', function(){ state.partPlayEnabled[part.id] = playCheck.checked; });
       playLabel.appendChild(playCheck);
-      playLabel.appendChild(document.createTextNode('Play'));
+      playLabel.appendChild(document.createTextNode('再生'));
       cPlay.appendChild(playLabel);
 
       // v2.26: fold the stave below into this one (differences become divisi), or split it out again
@@ -15003,6 +15364,18 @@
     });
     document.getElementById('copySongBtn').addEventListener('click', duplicateSong);
     document.getElementById('staveCountSelect').addEventListener('change', function(e){ setStaveCount(parseInt(e.target.value,10) || 1); });
+    document.getElementById('formationSelect').addEventListener('change', function(e){ if (e.target.value) applyFormation(e.target.value); });
+    document.getElementById('rangePresetSelect').addEventListener('change', function(e){
+      song.rangePreset = RANGE_PRESETS[e.target.value] ? e.target.value : 'adult';
+      afterEdit();
+      setStatus('音域プリセットを「' + RANGE_PRESETS[song.rangePreset].label + '」にしました。「パート生成」で反映されます。');
+    });
+    document.getElementById('estimateKeyBtn').addEventListener('click', function(){
+      if (!song.notes.length){ setStatus('先に主旋律を入れてください。調は主旋律から推定します。'); return; }
+      var cands = estimateKeyFromMelody();
+      renderKeyEstimateResults(cands);
+      setStatus(cands.length ? '調の候補: ' + cands.map(function(c){ return c.key; }).join(' / ') + '。候補を押すと適用してコード候補も入れます。' : '調を推定できませんでした。');
+    });
     document.getElementById('timeSigNum').addEventListener('change', function(e){ song.timeSig.beats = Math.max(1, parseInt(e.target.value,10)||4); afterEdit(); });
     document.getElementById('timeSigDen').addEventListener('change', function(e){ song.timeSig.unit = parseInt(e.target.value,10)||4; afterEdit(); });
     // Score pane theme (v1.6): black-on-white by default; a browser-wide preference, not per song.
@@ -16070,6 +16443,12 @@
       secondOrderMotion: secondOrderMotion, getStatus: function(){ return document.getElementById('statusText').textContent; },
       diaShift: diaShift, scalePcsOf: scalePcsOf, respellOrnaments: respellOrnaments, repShift: repShift,   // v2.43
       parseExampleIndex: parseExampleIndex, exampleTitle: exampleTitle, isBlankSong: isBlankSong, libraryIsEmpty: libraryIsEmpty,   // v2.15
+      // fork: formations, range presets, key estimation
+      CHORAL_FORMATIONS: CHORAL_FORMATIONS, CHORAL_FORMATION_ORDER: CHORAL_FORMATION_ORDER,
+      applyFormation: applyFormation, currentFormationId: currentFormationId,
+      RANGE_PRESETS: RANGE_PRESETS, RANGE_PRESET_ORDER: RANGE_PRESET_ORDER,
+      voiceRange: voiceRange, currentRangePresetId: currentRangePresetId,
+      estimateKeyFromMelody: estimateKeyFromMelody, applyEstimatedKey: applyEstimatedKey, keyIdForTonic: keyIdForTonic,
       // v3.0: sound banks
       SOUND_BANKS: SOUND_BANKS, SOUND_MODES: SOUND_MODES, bankIdForLabel: bankIdForLabel, bankIdForPart: bankIdForPart, banksForSong: banksForSong,
       setSoundMode: setSoundMode, getSoundMode: function(){ return state.soundMode; }, zoneFor: zoneFor, playNote: playNote,
